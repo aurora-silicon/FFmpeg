@@ -21,7 +21,10 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <drm/drm_fourcc.h>
 #include <linux/videodev2.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -40,6 +43,46 @@
 #ifndef USEC_PER_SEC
 #define USEC_PER_SEC 1000000
 #endif
+
+#ifndef DRM_FORMAT_P216
+#define DRM_FORMAT_P216 fourcc_code('P', '2', '1', '6')
+#endif
+#ifndef DRM_FORMAT_P416
+#define DRM_FORMAT_P416 fourcc_code('P', '4', '1', '6')
+#endif
+
+static uint32_t v4l2_av_pix_fmt_to_drm(enum AVPixelFormat pix_fmt)
+{
+    switch (pix_fmt) {
+    case AV_PIX_FMT_NV12:       return DRM_FORMAT_NV12;
+    case AV_PIX_FMT_NV21:       return DRM_FORMAT_NV21;
+    case AV_PIX_FMT_NV16:       return DRM_FORMAT_NV16;
+    case AV_PIX_FMT_NV24:       return DRM_FORMAT_NV24;
+    case AV_PIX_FMT_P216LE:     return DRM_FORMAT_P216;
+    case AV_PIX_FMT_P416LE:     return DRM_FORMAT_P416;
+    case AV_PIX_FMT_YUV420P:    return DRM_FORMAT_YUV420;
+    case AV_PIX_FMT_YUV422P:    return DRM_FORMAT_YUV422;
+    case AV_PIX_FMT_YUV411P:    return DRM_FORMAT_YUV411;
+    case AV_PIX_FMT_YUV410P:    return DRM_FORMAT_YUV410;
+    case AV_PIX_FMT_YUYV422:    return DRM_FORMAT_YUYV;
+    case AV_PIX_FMT_UYVY422:    return DRM_FORMAT_UYVY;
+#ifdef DRM_FORMAT_R8
+    case AV_PIX_FMT_GRAY8:      return DRM_FORMAT_R8;
+#endif
+#ifdef DRM_FORMAT_R16
+    case AV_PIX_FMT_GRAY16LE:   return DRM_FORMAT_R16;
+#endif
+    case AV_PIX_FMT_RGB555LE:   return DRM_FORMAT_XRGB1555;
+    case AV_PIX_FMT_RGB555BE:   return DRM_FORMAT_XRGB1555 | DRM_FORMAT_BIG_ENDIAN;
+    case AV_PIX_FMT_RGB565LE:   return DRM_FORMAT_RGB565;
+    case AV_PIX_FMT_RGB565BE:   return DRM_FORMAT_RGB565 | DRM_FORMAT_BIG_ENDIAN;
+    case AV_PIX_FMT_RGB24:      return DRM_FORMAT_RGB888;
+    case AV_PIX_FMT_BGR24:      return DRM_FORMAT_BGR888;
+    case AV_PIX_FMT_0RGB:       return DRM_FORMAT_BGRX8888;
+    case AV_PIX_FMT_BGR0:       return DRM_FORMAT_XRGB8888;
+    default:                    return 0;
+    }
+}
 
 static AVRational v4l2_timebase = { 1, USEC_PER_SEC };
 
@@ -500,12 +543,40 @@ static int v4l2_buffer_drmframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
     if (ctx->memory != V4L2_MEMORY_DMABUF || !drm || !desc)
         return AVERROR(EINVAL);
 
+    if (drm->nb_objects <= 0 || drm->nb_objects > AV_DRM_MAX_PLANES ||
+        drm->nb_layers <= 0 || drm->nb_layers > AV_DRM_MAX_PLANES)
+        return AVERROR(EINVAL);
+
+    for (i = 0; i < drm->nb_objects; i++) {
+        uint64_t mod = drm->objects[i].format_modifier;
+        if (mod != DRM_FORMAT_MOD_LINEAR && mod != DRM_FORMAT_MOD_INVALID) {
+            av_log(logger(out), AV_LOG_ERROR,
+                   "%s: unsupported DRM format modifier 0x%"PRIx64" on object %d\n",
+                   ctx->name, mod, i);
+            return AVERROR(EINVAL);
+        }
+    }
+
+    if (drm->nb_layers == 1) {
+        uint32_t expected = v4l2_av_pix_fmt_to_drm(ctx->av_pix_fmt);
+        if (!expected || drm->layers[0].format != expected) {
+            av_log(logger(out), AV_LOG_ERROR,
+                   "%s: DRM layer format 0x%08"PRIx32" does not match %s (expected 0x%08"PRIx32")\n",
+                   ctx->name, drm->layers[0].format, desc->name, expected);
+            return AVERROR(EINVAL);
+        }
+    }
+
     /* Flatten the layers: one NV16 layer and an R8 + GR88 pair describe the same memory. */
     for (i = 0; i < drm->nb_layers; i++) {
+        if (drm->layers[i].nb_planes <= 0 || drm->layers[i].nb_planes > AV_DRM_MAX_PLANES)
+            return AVERROR(EINVAL);
         for (int j = 0; j < drm->layers[i].nb_planes; j++) {
-            if (nb_drm_planes == AV_DRM_MAX_PLANES)
+            const AVDRMPlaneDescriptor *pl = &drm->layers[i].planes[j];
+            if (nb_drm_planes == AV_DRM_MAX_PLANES ||
+                pl->object_index < 0 || pl->object_index >= drm->nb_objects)
                 return AVERROR(EINVAL);
-            p[nb_drm_planes++] = &drm->layers[i].planes[j];
+            p[nb_drm_planes++] = pl;
         }
     }
 
@@ -579,7 +650,7 @@ static int v4l2_buffer_drmframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
         return AVERROR(EINVAL);
     }
 
-    out->dmabuf_fd = drm->objects[0].fd;
+    out->dmabuf_fd = drm->objects[p[0]->object_index].fd;
 
     /* Keep the dma-bufs alive while the driver reads them. */
     av_frame_free(&out->dmabuf_frame);
@@ -645,6 +716,19 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
     return 0;
 }
 
+static void v4l2_buffer_set_avpkt_meta(AVPacket *pkt, V4L2Buffer *avbuf)
+{
+    if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
+        pkt->flags |= AV_PKT_FLAG_KEY;
+
+    if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
+        av_log(logger(avbuf), AV_LOG_ERROR, "%s driver encode error\n", avbuf->context->name);
+        pkt->flags |= AV_PKT_FLAG_CORRUPT;
+    }
+
+    pkt->dts = pkt->pts = v4l2_get_pts(avbuf);
+}
+
 int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
 {
     int ret;
@@ -657,15 +741,39 @@ int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
     pkt->size = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
     pkt->data = pkt->buf->data;
 
-    if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
-        pkt->flags |= AV_PKT_FLAG_KEY;
+    v4l2_buffer_set_avpkt_meta(pkt, avbuf);
 
-    if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
-        av_log(logger(avbuf), AV_LOG_ERROR, "%s driver encode error\n", avbuf->context->name);
-        pkt->flags |= AV_PKT_FLAG_CORRUPT;
-    }
+    return 0;
+}
 
-    pkt->dts = pkt->pts = v4l2_get_pts(avbuf);
+int ff_v4l2_buffer_buf_to_avpkt_copy(AVPacket *pkt, V4L2Buffer *avbuf)
+{
+    size_t data_offset, bytesused, size;
+    int ret;
+
+    av_packet_unref(pkt);
+    if (avbuf->num_planes < 1)
+        return AVERROR(EINVAL);
+
+    data_offset = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->planes[0].data_offset : 0;
+    bytesused   = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
+    if (data_offset > avbuf->plane_info[0].length ||
+        bytesused < data_offset ||
+        bytesused > avbuf->plane_info[0].length)
+        return AVERROR(EINVAL);
+
+    size = bytesused - data_offset;
+    if (size > INT_MAX)
+        return AVERROR(EINVAL);
+
+    ret = av_new_packet(pkt, (int)size);
+    if (ret < 0)
+        return ret;
+
+    if (size)
+        memcpy(pkt->data, (const uint8_t *)avbuf->plane_info[0].mm_addr + data_offset, size);
+
+    v4l2_buffer_set_avpkt_meta(pkt, avbuf);
 
     return 0;
 }

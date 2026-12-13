@@ -29,7 +29,6 @@
 #include <poll.h>
 #include "libavutil/hwcontext_drm.h"
 #include "libavutil/mem.h"
-#include "libavutil/time.h"
 #include "libavcodec/avcodec.h"
 #include "decode.h"
 #include "v4l2_buffers.h"
@@ -286,6 +285,26 @@ static int v4l2_output_pending(V4L2m2mContext *s)
     return 0;
 }
 
+static int v4l2_capture_has_queued(const V4L2Context *ctx)
+{
+    if (!ctx->buffers)
+        return 0;
+
+    for (int i = 0; i < ctx->num_buffers; i++)
+        if (ctx->buffers[i].status == V4L2BUF_IN_DRIVER)
+            return 1;
+    return 0;
+}
+
+void ff_v4l2_context_reap_output(V4L2Context *ctx)
+{
+    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) || !ctx->buffers || !ctx->streamon)
+        return;
+
+    while (v4l2_dequeue_v4l2buf(ctx, 0))
+        ;
+}
+
 static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
 {
     struct v4l2_plane planes[VIDEO_MAX_PLANES];
@@ -311,35 +330,16 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
 
     /* if we are draining and there are no more capture buffers queued in the driver we are done */
     if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx_to_m2mctx(ctx)->draining) {
-        V4L2m2mContext *s = ctx_to_m2mctx(ctx);
-        int waited;
-
-        for (waited = 0; ; waited++) {
-            for (i = 0; i < ctx->num_buffers; i++) {
-                /* capture buffer initialization happens during decode hence
-                 * detection happens at runtime
-                 */
-                if (!ctx->buffers)
-                    break;
-
-                if (ctx->buffers[i].status == V4L2BUF_IN_DRIVER)
-                    goto start;
-            }
-
-            /*
-             * An encoder may still hold queued frames while the caller holds
-             * every capture buffer in packets it has not freed yet (a muxer
-             * queue in another thread): wait for one to come back rather than
-             * end the stream without those frames.
+        for (i = 0; i < ctx->num_buffers; i++) {
+            /* capture buffer initialization happens during decode hence
+             * detection happens at runtime
              */
-            if (!ctx->buffers || av_codec_is_decoder(s->avctx->codec) ||
-                waited == 2000 || !v4l2_output_pending(s))
+            if (!ctx->buffers)
                 break;
-            av_usleep(1000);
+
+            if (ctx->buffers[i].status == V4L2BUF_IN_DRIVER)
+                goto start;
         }
-        if (waited == 2000)
-            av_log(logger(ctx), AV_LOG_WARNING, "%s: frames left in the driver: every "
-                   "capture buffer is still held in a packet\n", ctx->name);
         ctx->done = 1;
         return NULL;
     }
@@ -656,7 +656,7 @@ int ff_v4l2_context_enqueue_frame(V4L2Context* ctx, const AVFrame* frame)
          * free buffer that last carried this frame's first dma-buf.
          */
         const AVDRMFrameDescriptor *drm = (const AVDRMFrameDescriptor *)frame->data[0];
-        int fd = drm && drm->nb_objects ? drm->objects[0].fd : -1;
+        int fd = drm && drm->nb_objects > 0 ? drm->objects[0].fd : -1;
 
         for (int i = 0; fd >= 0 && i < ctx->num_buffers; i++) {
             V4L2Buffer *b = &ctx->buffers[i];
@@ -672,7 +672,10 @@ int ff_v4l2_context_enqueue_frame(V4L2Context* ctx, const AVFrame* frame)
     if (ret)
         return ret;
 
-    return ff_v4l2_buffer_enqueue(avbuf);
+    ret = ff_v4l2_buffer_enqueue(avbuf);
+    if (ret < 0)
+        av_frame_free(&avbuf->dmabuf_frame);
+    return ret;
 }
 
 int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
@@ -722,6 +725,7 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
 
 int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt, int timeout)
 {
+    V4L2m2mContext *s = ctx_to_m2mctx(ctx);
     V4L2Buffer *avbuf;
 
     /*
@@ -735,6 +739,30 @@ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt, int timeout)
             return AVERROR_EOF;
 
         return AVERROR(EAGAIN);
+    }
+
+    /*
+     * If handing out this capture buffer zero-copy would leave no capture
+     * buffer queued in the driver while the encoder still has work pending,
+     * copy the payload into a self-owned packet and re-queue the capture
+     * buffer right away so callers that hold packets across drain cannot
+     * deadlock or drop trailing frames.
+     */
+    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx->streamon && !ctx->done &&
+        !av_codec_is_decoder(s->avctx->codec) &&
+        !v4l2_capture_has_queued(ctx) &&
+        (s->draining || v4l2_output_pending(s))) {
+        int ret = ff_v4l2_buffer_buf_to_avpkt_copy(pkt, avbuf);
+        if (ret < 0) {
+            ff_v4l2_buffer_enqueue(avbuf);
+            return ret;
+        }
+        ret = ff_v4l2_buffer_enqueue(avbuf);
+        if (ret < 0) {
+            av_packet_unref(pkt);
+            return ret;
+        }
+        return 0;
     }
 
     return ff_v4l2_buffer_buf_to_avpkt(pkt, avbuf);

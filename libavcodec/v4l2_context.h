@@ -193,4 +193,10 @@ int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt);
  */
 int ff_v4l2_context_enqueue_frame(V4L2Context* ctx, const AVFrame* f);
 
+/**
+ * Dequeues any completed output buffers without blocking, releasing any
+ * imported DMABUF frame references they hold.
+ */
+void ff_v4l2_context_reap_output(V4L2Context *ctx);
+
 #endif // AVCODEC_V4L2_CONTEXT_H

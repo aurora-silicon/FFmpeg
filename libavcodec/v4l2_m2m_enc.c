@@ -392,8 +392,11 @@ dequeue:
      * frame in flight and leave the device idle between frames; returning
      * EAGAIN lets the caller queue more input while earlier frames are encoded.
      */
-    return ff_v4l2_context_dequeue_packet(capture, avpkt,
-                                          s->draining || v4l2_output_full(output) ? -1 : 0);
+    ret = ff_v4l2_context_dequeue_packet(capture, avpkt,
+                                         s->draining || v4l2_output_full(output) ? -1 : 0);
+    if (ret == AVERROR(EAGAIN))
+        ff_v4l2_context_reap_output(output);
+    return ret;
 }
 
 static av_cold int v4l2_encode_init(AVCodecContext *avctx)
