@@ -64,8 +64,13 @@ typedef struct V4L2Buffer {
     struct v4l2_plane planes[VIDEO_MAX_PLANES];
 
     int flags;
-    enum V4L2Buffer_status status;
+    atomic_int status;
 
+    /* V4L2_MEMORY_DMABUF output buffers: the frame whose dma-bufs are queued,
+     * kept referenced until the driver returns the buffer. */
+    AVFrame *dmabuf_frame;
+    /* first dma-buf fd last queued in this buffer, -1 if none */
+    int dmabuf_fd;
 } V4L2Buffer;
 
 /**
@@ -90,6 +95,12 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *buf);
  *
  */
 int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *buf);
+
+/**
+ * Copies the data from a V4L2Buffer into a self-owned AVPacket without
+ * retaining a reference on the V4L2Buffer.
+ */
+int ff_v4l2_buffer_buf_to_avpkt_copy(AVPacket *pkt, V4L2Buffer *buf);
 
 /**
  * Extracts the data from an AVPacket to a V4L2Buffer
