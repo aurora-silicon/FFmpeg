@@ -309,7 +309,7 @@ static int planarToP01xWrapper(SwsInternal *c, const uint8_t *const src8[],
             uint16_t *tdstUV = dstUV;
             const uint16_t *tsrc1 = src[1];
             const uint16_t *tsrc2 = src[2];
-            for (x = c->opts.src_w / 2; x > 0; x--) {
+            for (x = c->chrSrcW; x > 0; x--) {
                 *tdstUV++ = *tsrc1++ << shift[1];
                 *tdstUV++ = *tsrc2++ << shift[2];
             }
@@ -357,7 +357,7 @@ static int planar8ToP01xleWrapper(SwsInternal *c, const uint8_t *const src[],
             uint16_t *tdstUV = dstUV;
             const uint8_t *tsrc1 = src1;
             const uint8_t *tsrc2 = src2;
-            for (x = c->opts.src_w / 2; x > 0; x--) {
+            for (x = c->chrSrcW; x > 0; x--) {
                 t = *tsrc1++;
                 output_pixel(tdstUV++, t << 8);
                 t = *tsrc2++;
