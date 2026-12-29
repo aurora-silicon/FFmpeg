@@ -292,6 +292,12 @@ static int planarToP01xWrapper(SwsInternal *c, const uint8_t *const src8[],
         dst_format->comp[2].depth + dst_format->comp[2].shift -
         src_format->comp[2].depth - src_format->comp[2].shift,
     };
+    /* P010 reserves the low six bits even with 12/14/16-bit inputs. */
+    const uint16_t mask[3] = {
+        0xffffU << dst_format->comp[0].shift,
+        0xffffU << dst_format->comp[1].shift,
+        0xffffU << dst_format->comp[2].shift,
+    };
 
     av_assert0(!(srcStride[0] % 2 || srcStride[1] % 2 || srcStride[2] % 2 ||
                  dstStride[0] % 2 || dstStride[1] % 2));
@@ -300,7 +306,7 @@ static int planarToP01xWrapper(SwsInternal *c, const uint8_t *const src8[],
         uint16_t *tdstY = dstY;
         const uint16_t *tsrc0 = src[0];
         for (x = c->opts.src_w; x > 0; x--) {
-            *tdstY++ = *tsrc0++ << shift[0];
+            *tdstY++ = (*tsrc0++ << shift[0]) & mask[0];
         }
         src[0] += srcStride[0] / 2;
         dstY += dstStride[0] / 2;
@@ -309,9 +315,9 @@ static int planarToP01xWrapper(SwsInternal *c, const uint8_t *const src8[],
             uint16_t *tdstUV = dstUV;
             const uint16_t *tsrc1 = src[1];
             const uint16_t *tsrc2 = src[2];
-            for (x = c->opts.src_w / 2; x > 0; x--) {
-                *tdstUV++ = *tsrc1++ << shift[1];
-                *tdstUV++ = *tsrc2++ << shift[2];
+            for (x = c->chrSrcW; x > 0; x--) {
+                *tdstUV++ = (*tsrc1++ << shift[1]) & mask[1];
+                *tdstUV++ = (*tsrc2++ << shift[2]) & mask[2];
             }
             src[1] += srcStride[1] / 2;
             src[2] += srcStride[2] / 2;
@@ -357,7 +363,7 @@ static int planar8ToP01xleWrapper(SwsInternal *c, const uint8_t *const src[],
             uint16_t *tdstUV = dstUV;
             const uint8_t *tsrc1 = src1;
             const uint8_t *tsrc2 = src2;
-            for (x = c->opts.src_w / 2; x > 0; x--) {
+            for (x = c->chrSrcW; x > 0; x--) {
                 t = *tsrc1++;
                 output_pixel(tdstUV++, t << 8);
                 t = *tsrc2++;
